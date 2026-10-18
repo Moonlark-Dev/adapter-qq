@@ -52,6 +52,7 @@ from .models import (
     APIPermissionDemandIdentify,
     AudioControl,
     AudioStatus,
+    BatchRemoveMembersReturn,
     Channel,
     ChannelPermissions,
     ChannelSubType,
@@ -64,9 +65,17 @@ from .models import (
     GetRoleMembersReturn,
     GetThreadReturn,
     GetThreadsListReturn,
+    GroupBotStateReturn,
+    GroupInfoReturn,
+    GroupMemberBlacklistReturn,
+    GroupMemberInfo,
+    GroupMembersReturn,
+    GroupRestrictChatSettingReturn,
     Guild,
+    JoinRequestListReturn,
     Media,
     Member,
+    MemberBlacklistOpReturn,
     MessageActionButton,
     MessageArk,
     MessageEmbed,
@@ -92,6 +101,7 @@ from .models import (
     RemindType,
     RichText,
     Schedule,
+    SetMemberMuteState,
     ShardUrlGetReturn,
     SpeakPermission,
     UrlGetReturn,
@@ -103,6 +113,8 @@ from .utils import API, exclude_none, log
 if TYPE_CHECKING:
     from .adapter import Adapter
 
+# 分片转存 BDH 通道异常，请重试
+FILE_BDH_ERROR_CODE = 40093001
 
 DEFAULT_FILENAME = "default"
 
@@ -130,21 +142,87 @@ async def _check_reply(
         except Exception as e:
             log("WARNING", f"Error when getting message reply info: {e!r}", e)
     else:
-        if not event.msg_elements:
+        if event.message_type != 103 or not event.msg_elements:
             return
-        # Only handle if the first element is actually a reply/quote segment
-        if (
-            not hasattr(event.msg_elements[0], "type")
-            or event.msg_elements[0].type != "reply"
-        ):
+        prefix = "ref_msg_idx="
+        ref_msg_idx = (
+            next(
+                (
+                    value.removeprefix(prefix)
+                    for value in event.message_scene.ext
+                    if value.startswith(prefix)
+                ),
+                None,
+            )
+            if event.message_scene
+            else None
+        )
+        if not ref_msg_idx:
             return
-        event.reply = event.msg_elements[0]
+        event.reply = next(
+            (
+                element
+                for element in event.msg_elements
+                if element.msg_idx == ref_msg_idx
+            ),
+            None,
+        )
+        if not event.reply:
+            return
         if (
             event.reply.author
             and event.reply.author.bot
             and event.reply.author.username == bot.self_info.username
         ):
             event.to_me = True
+
+        if not isinstance(event, GroupMessageCreateEvent):
+            return
+        message = event.get_message()
+        mention_index = 0
+        while (
+            mention_index < len(message)
+            and message[mention_index].type == "text"
+            and not message[mention_index].data["text"].strip()
+        ):
+            mention_index += 1
+        if (
+            mention_index >= len(message)
+            or message[mention_index].type != "mention_user"
+        ):
+            return
+
+        mention = message[mention_index]
+        mention_id = mention.data.get("user_id")
+        author = event.reply.author
+        author_ids = (
+            {
+                value
+                for value in (author.id, author.user_openid, author.member_openid)
+                if value
+            }
+            if author
+            else set()
+        )
+        if author_ids and mention_id not in author_ids:
+            return
+
+        # 当前 QQ 群引用消息可能不下发 MsgElement.author；这种情况下，引用消息
+        # 正文开头的首个用户提及是 QQ 客户端自动添加的回复对象。
+        if not author_ids and mention_id not in {
+            getattr(user, "id", None) for user in event.mentions or []
+        }:
+            return
+
+        if mention.data.get("is_bot", False):
+            event.to_me = True
+        del message[: mention_index + 1]
+        if message and message[0].type == "text":
+            message[0].data["text"] = message[0].data["text"].lstrip()
+            if not message[0].data["text"]:
+                del message[0]
+        if not message:
+            message.append(MessageSegment.text(""))
 
 
 def _check_at_me(
@@ -158,7 +236,7 @@ def _check_at_me(
         event.original_message = message.copy()
         event.original_message.insert(0, MessageSegment.mention_user(bot.self_info.id))
         if message and message[0].type == "text":
-            message[0].data["text"] = message[0].data["text"].lstrip("\xa0").lstrip()
+            message[0].data["text"] = message[0].data["text"].lstrip()
             if not message[0].data["text"]:
                 del message[0]
         if not message:
@@ -197,7 +275,7 @@ def _check_at_me(
         deleted = True
         event.to_me = True
         if message and message[0].type == "text":
-            message[0].data["text"] = message[0].data["text"].lstrip("\xa0").lstrip()
+            message[0].data["text"] = message[0].data["text"].lstrip()
             if not message[0].data["text"]:
                 del message[0]
 
@@ -1948,16 +2026,29 @@ class Bot(BaseBot):
         presigned_url: str,
         data: bytes,
         semaphore: asyncio.Semaphore | None = None,
+        max_attempts: int = 3,
     ) -> None:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+
         async with semaphore or nullcontext():
             await self.put_upload_part(presigned_url=presigned_url, data=data)
-            await self.post_c2c_upload_part_finish(
-                openid=openid,
-                upload_id=upload_id,
-                part_index=index,
-                block_size=len(data),
-                md5=hashlib.md5(data).hexdigest(),
-            )
+            md5 = hashlib.md5(data).hexdigest()
+            for attempt in range(max_attempts):
+                try:
+                    await self.post_c2c_upload_part_finish(
+                        openid=openid,
+                        upload_id=upload_id,
+                        part_index=index,
+                        block_size=len(data),
+                        md5=md5,
+                    )
+                except ActionFailed as e:
+                    if e.code != FILE_BDH_ERROR_CODE or attempt == max_attempts - 1:
+                        raise
+                    await asyncio.sleep(5)
+                else:
+                    break
 
     @API
     async def post_c2c_upload_prepare(
@@ -2179,16 +2270,29 @@ class Bot(BaseBot):
         presigned_url: str,
         data: bytes,
         semaphore: asyncio.Semaphore | None = None,
+        max_attempts: int = 3,
     ) -> None:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+
         async with semaphore or nullcontext():
             await self.put_upload_part(presigned_url=presigned_url, data=data)
-            await self.post_group_upload_part_finish(
-                group_openid=group_openid,
-                upload_id=upload_id,
-                part_index=index,
-                block_size=len(data),
-                md5=hashlib.md5(data).hexdigest(),
-            )
+            md5 = hashlib.md5(data).hexdigest()
+            for attempt in range(max_attempts):
+                try:
+                    await self.post_group_upload_part_finish(
+                        group_openid=group_openid,
+                        upload_id=upload_id,
+                        part_index=index,
+                        block_size=len(data),
+                        md5=md5,
+                    )
+                except ActionFailed as e:
+                    if e.code != FILE_BDH_ERROR_CODE or attempt == max_attempts - 1:
+                        raise
+                    await asyncio.sleep(5)
+                else:
+                    break
 
     @API
     async def post_group_upload_prepare(
@@ -2268,4 +2372,194 @@ class Bot(BaseBot):
         )
         return type_validate_python(
             PostGroupMembersReturn, await self._request(request)
+        )
+
+    @API
+    async def get_group_info(
+        self,
+        *,
+        group_id: str,
+    ) -> GroupInfoReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "groups", group_id, "info"),
+        )
+        return type_validate_python(GroupInfoReturn, await self._request(request))
+
+    @API
+    async def get_group_bot_state(
+        self,
+        *,
+        group_id: str,
+    ) -> GroupBotStateReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "groups", group_id, "bot_state"),
+        )
+        return type_validate_python(GroupBotStateReturn, await self._request(request))
+
+    @API
+    async def get_group_mute_setting(
+        self,
+        *,
+        group_id: str,
+    ) -> GroupRestrictChatSettingReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_id, "restrict_chat_setting"
+            ),
+        )
+        return type_validate_python(
+            GroupRestrictChatSettingReturn, await self._request(request)
+        )
+
+    @API
+    async def set_group_members_mute(
+        self, *, group_id: str, members: list[SetMemberMuteState]
+    ) -> None:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_id, "restrict_chat_setting"
+            ),
+            json={"members": [m.dict(exclude_none=True) for m in members]},
+        )
+        return await self._request(request)
+
+    @API
+    async def get_group_join_request_list(
+        self,
+        *,
+        group_id: str,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> JoinRequestListReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_id, "join_request_list"
+            ),
+            params=exclude_none({"cursor": cursor, "limit": limit}),
+        )
+        return type_validate_python(JoinRequestListReturn, await self._request(request))
+
+    @API
+    async def approval_join_request(
+        self,
+        *,
+        group_id: str,
+        member_openid: str,
+        op: Literal["approve", "decline"],
+        join_request_id: str | None = None,
+        reject_reason: str | None = None,
+        add_to_member_blacklist: bool | None = None,
+    ) -> None:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_id, "approval_join_request", member_openid
+            ),
+            json=exclude_none(
+                {
+                    "op": op,
+                    "join_request_id": join_request_id,
+                    "reject_reason": reject_reason,
+                    "add_to_member_blacklist": add_to_member_blacklist,
+                }
+            ),
+        )
+        return await self._request(request)
+
+    @API
+    async def get_group_members(
+        self,
+        *,
+        group_openid: str,
+        cursor: str | None = None,
+    ) -> GroupMembersReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_openid, "members"
+            ),
+            params=exclude_none({"cursor": cursor}),
+        )
+        return type_validate_python(GroupMembersReturn, await self._request(request))
+
+    @API
+    async def get_group_member(
+        self,
+        *,
+        group_openid: str,
+        member_openid: str,
+    ) -> GroupMemberInfo:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_openid, "members", member_openid
+            ),
+        )
+        return type_validate_python(GroupMemberInfo, await self._request(request))
+
+    @API
+    async def batch_remove_group_members(
+        self,
+        *,
+        group_openid: str,
+        member_openids: list[str],
+        add_to_member_blacklist: bool | None = None,
+    ) -> BatchRemoveMembersReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_openid, "batch_remove_members"
+            ),
+            json=exclude_none(
+                {
+                    "member_openids": member_openids,
+                    "add_to_member_blacklist": add_to_member_blacklist,
+                }
+            ),
+        )
+        return type_validate_python(
+            BatchRemoveMembersReturn, await self._request(request)
+        )
+
+    @API
+    async def get_group_member_blacklist(
+        self,
+        *,
+        group_openid: str,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> GroupMemberBlacklistReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_openid, "member_blacklist"
+            ),
+            params=exclude_none({"cursor": cursor, "limit": limit}),
+        )
+        return type_validate_python(
+            GroupMemberBlacklistReturn, await self._request(request)
+        )
+
+    @API
+    async def post_group_member_blacklist(
+        self,
+        *,
+        group_openid: str,
+        op: Literal["add", "del"],
+        member_openids: list[str],
+    ) -> MemberBlacklistOpReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_openid, "member_blacklist"
+            ),
+            json=exclude_none({"op": op, "member_openids": member_openids}),
+        )
+        return type_validate_python(
+            MemberBlacklistOpReturn, await self._request(request)
         )
